@@ -1,0 +1,101 @@
+{
+  "theme_and_archetype": {
+    "domain": "Property Management SaaS",
+    "theme": "LIGHT",
+    "archetype": "4 (Swiss & High-Contrast)",
+    "reasoning": "A high-contrast light theme with Brilliant Blue and Rose alerts perfectly balances the requested Material Design cleanliness with the authoritative, clear 'Swiss' aesthetic required for functional triaging."
+  },
+  "typography": {
+    "headings": {
+      "font_family": "Outfit",
+      "weights": ["600", "700", "800"],
+      "usage": "Use tight letter spacing (tracking-tight) for all headings to give a commanding, authoritative presence."
+    },
+    "body": {
+      "font_family": "IBM Plex Sans",
+      "weights": ["400", "500"],
+      "usage": "Clean, highly legible monospace-adjacent sans for data density and forms."
+    },
+    "scale": {
+      "h1": "text-4xl sm:text-5xl font-extrabold tracking-tighter",
+      "h2": "text-2xl sm:text-3xl font-bold tracking-tight",
+      "h3": "text-xl sm:text-2xl font-semibold",
+      "body": "text-base leading-relaxed",
+      "label": "text-xs font-bold uppercase tracking-[0.2em] text-slate-500"
+    }
+  },
+  "colors": {
+    "background": "#FAFAFA",
+    "surface": "#FFFFFF",
+    "primary": "#1e3a8a",
+    "primary_hover": "#172554",
+    "alert": "#ef4444",
+    "alert_hover": "#dc2626",
+    "text_primary": "#0A0A0A",
+    "text_secondary": "#525252",
+    "border": "#E5E5E5",
+    "status_high": "#ef4444",
+    "status_medium": "#eab308",
+    "status_low": "#22c55e",
+    "rules": [
+      "No pure #000000. Use #0A0A0A for maximum contrast text.",
+      "Never use full-screen gradients.",
+      "Use #ef4444 exclusively for alerts and high-severity triage items."
+    ]
+  },
+  "layout_and_spacing": {
+    "strategy": "Mobile-First 'Control Room' Grid",
+    "spacing_scale": "p-4, p-6, p-8, p-12",
+    "dashboard_grid": "grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-4 or gap-6. Dense data, every pixel utilized.",
+    "tenant_portal": "Bottom-heavy layout for one-handed mobile operation. Action buttons fixed at the bottom.",
+    "container_rules": "Cards must have internal padding (p-6) to prevent text collision. Override Shadcn default card padding if necessary."
+  },
+  "surfaces_and_borders": {
+    "style": "Grid Borders (Technical Look)",
+    "borders": "1px solid #E5E5E5. Crisp, no soft drop shadows.",
+    "radius": "rounded-md (max 8px). Avoid fully rounded pill shapes.",
+    "cards": "Flat background, 1px subtle border, no shadow by default. On hover: slight lift (-translate-y-1) and subtle shadow-sm."
+  },
+  "components": {
+    "strategy": "Shadcn UI deeply customized to fit the Swiss Brutalist aesthetic. Use .js extensions for all files, no .tsx.",
+    "buttons": "Square or slightly rounded (rounded-md). High contrast background (Primary or Alert) with pure white text.",
+    "inputs": "Shadcn forms with clear 1px borders. Focus state must use ring-2 ring-[#1e3a8a].",
+    "triage_badges": "Solid sharp background colors corresponding to severity, uppercase text.",
+    "chat_thread": "Distinct left/right alignment but keep bubbles squared off with max 8px radius. High contrast timestamps."
+  },
+  "interactions_and_motion": {
+    "hover_states": "Buttons must get darker on hover. Cards lift slightly.",
+    "transitions": "transition-all duration-200 ease-in-out for buttons and links.",
+    "feedback": "Use Sonner for toast notifications on successful dispatch or error."
+  },
+  "icons": {
+    "library": "lucide-react",
+    "usage": "Use consistently for action buttons, triage severity indicators, and navigation."
+  },
+  "testing": {
+    "data_testid_rule": "All interactive and key informational elements MUST include a data-testid attribute (e.g., data-testid=\"tenant-submit-issue-btn\")."
+  },
+  "media": {
+    "image_urls": [
+      {
+        "category": "hero_background",
+        "url": "https://images.pexels.com/photos/35339499/pexels-photo-35339499.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940",
+        "description": "Modern apartment building. Use for tenant portal login background or header."
+      },
+      {
+        "category": "vendor_profile",
+        "url": "https://images.unsplash.com/photo-1621905251189-08b45d6a269e?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NTY2Nzh8MHwxfHNlYXJjaHwxfHxtYWludGVuYW5jZSUyMHdvcmtlcnxlbnwwfHx8fDE3ODI4MzMxMTd8MA&ixlib=rb-4.1.0&q=85",
+        "description": "Maintenance worker for vendor assignment preview/avatar."
+      }
+    ]
+  },
+  "instructions_to_main_agent": [
+    "Build the SPA using React and Tailwind CSS. All components must be .js files, NOT .tsx.",
+    "Implement the Tenant Quick-Issue Portal as a mobile-first flow, ensuring large, easily tappable areas, positioned favorably for one-handed operation.",
+    "Implement the Landlord Command Center using the defined Grid Borders style, prioritizing density and clear high-contrast triage alerts.",
+    "Use standard HTML/Tailwind for structural layout, but Shadcn components for complex interactivity.",
+    "Ensure the Indian GST flag is visible if repairs exceed ₹7,500/month.",
+    "Do not use generic fonts like Inter or Roboto for headings; use the specified Outfit font.",
+    "Apply data-testid to all interactive elements."
+  ]
+}
