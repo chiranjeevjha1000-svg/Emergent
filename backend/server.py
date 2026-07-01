@@ -309,17 +309,16 @@ async def list_units(user: dict = Depends(require_landlord)):
 async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
     unit_id = str(uuid.uuid4())
     portal_token = secrets.token_urlsafe(16)
-    invite_code = secrets.token_urlsafe(6)
     payload = data.model_dump()
-    # Auto-generate 6-char alphanumeric temporary password (feature #2)
+    # ONE 6-char alphanumeric code used as BOTH login PIN AND invite code (avoid tenant confusion)
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
     tenant_pw = payload.pop("tenant_password", None) or "".join(secrets.choice(alphabet) for _ in range(6))
+    invite_code = tenant_pw  # unified: same code works for login PIN and register invite
     doc = {"id": unit_id, "landlord_id": user["id"], **payload,
            "tenant_password_hash": hash_password(tenant_pw),
            "portal_token": portal_token, "invite_code": invite_code,
            "email_registered": False, "created_at": now_iso()}
     await db.units.insert_one(doc)
-    # Auto-send Twilio SMS with credentials (wrapped in try/catch)
     app_url = os.environ.get("APP_PUBLIC_URL", "")
     try:
         send_sms(
@@ -330,7 +329,7 @@ async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
         logger.error(f"Tenant welcome SMS failed: {e}")
     doc.pop("_id", None)
     doc.pop("tenant_password_hash", None)
-    doc["temporary_password"] = tenant_pw  # returned once so landlord sees it
+    doc["temporary_password"] = tenant_pw
     return doc
 
 @api.delete("/units/{unit_id}")
@@ -742,6 +741,8 @@ async def startup():
     await db.messages.create_index("work_order_id")
     init_storage()
     await seed_admin_and_data()
+    import asyncio
+    asyncio.create_task(schedule_cron_runner())
     # write test credentials
     try:
         memdir = Path("/app/memory")
@@ -1055,6 +1056,37 @@ async def vendors_ytd(user: dict = Depends(require_landlord)):
     results.sort(key=lambda r: r["ytd_total"], reverse=True)
     return {"year": datetime.now(timezone.utc).year, "vendors": results,
             "flagged": [r for r in results if r["threshold_exceeded"]]}
+
+
+async def schedule_cron_runner():
+    """Background: every hour, spawn WOs for schedules whose next_run has passed."""
+    import asyncio
+    while True:
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            due = await db.schedules.find({"next_run": {"$lte": now}}, {"_id": 0}).to_list(500)
+            for s in due:
+                unit = await db.units.find_one({"id": s["unit_id"]})
+                if not unit:
+                    continue
+                triage = compute_severity(s["category"], s.get("description", ""))
+                ts = now_iso()
+                wo_id = str(uuid.uuid4())
+                await db.work_orders.insert_one({
+                    "id": wo_id, "landlord_id": s["landlord_id"], "unit_id": unit["id"],
+                    "unit_name": unit["name"], "tenant_name": unit["tenant_name"], "tenant_phone": unit["tenant_phone"],
+                    "title": f"[Scheduled] {s['title']}", "description": s.get("description", ""),
+                    "category": s["category"], "photo_paths": [], "severity_score": triage["severity_score"],
+                    "priority": triage["priority"], "status": "reported", "vendor_id": None, "vendor_name": None,
+                    "audit_trail": [{"event": "Scheduled Maintenance Auto-Created (cron)", "actor": "system", "at": ts}],
+                    "created_at": ts, "resolved_at": None,
+                })
+                next_run = (datetime.now(timezone.utc) + timedelta(days=s["interval_days"])).isoformat()
+                await db.schedules.update_one({"id": s["id"]}, {"$set": {"next_run": next_run}, "$inc": {"runs": 1}})
+                logger.info(f"[cron] Spawned WO {wo_id}")
+        except Exception as e:
+            logger.error(f"[cron] error: {e}")
+        await asyncio.sleep(3600)
 
 
 app.include_router(api)

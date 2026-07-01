@@ -1,0 +1,29 @@
+{
+  "summary": "Backend verification of tenant PIN/invite_code unification bug fix. Created 3 units and confirmed temporary_password === invite_code every time (VESU94, FHUKFH, 44CAYT). Verified tenant can login with that code AND tenant can register using the same code as invite_code. Landlord auth, /api/stats and /api/vendors/ytd regression checks pass; RapidFix Plumbing Co. correctly flagged at $650 YTD (threshold_exceeded=true) for 1099-NEC banner. One pre-existing schedule (bc652811...) has a stale unit reference causing /schedules/{sid}/run to 500 — unrelated to this fix but worth reporting.",
+  "tested_scope": ["backend", "auth", "integration"],
+  "passed": [
+    "POST /api/auth/login (landlord) -> 200, role=landlord",
+    "POST /api/units x3 -> 200; temporary_password == invite_code in ALL responses (VESU94, FHUKFH, 44CAYT)",
+    "POST /api/auth/tenant-login using returned code as password -> 200, role=tenant, portal_token returned",
+    "POST /api/auth/tenant-register using returned code as invite_code (new email/password) -> 200, role=tenant",
+    "GET /api/schedules -> 200 (cron background task did not crash startup)",
+    "GET /api/stats -> 200 with keys total_wos/open_wos/high_priority/resolved/avg_resolution_hours",
+    "GET /api/vendors/ytd -> 200; RapidFix Plumbing Co. ytd_total=650 threshold_exceeded=true (1099-NEC data source healthy)"
+  ],
+  "failed": [
+    {
+      "area": "POST /api/schedules/{sid}/run",
+      "issue": "500 Internal Server Error on seeded schedule bc652811-3a74-4518-a7d8-c88bf062c2d3 because its referenced unit no longer exists in DB — server.py line 939 accesses unit['id'] with unit=None.",
+      "evidence": "Traceback in backend.err.log: TypeError: 'NoneType' object is not subscriptable at run_schedule (server.py:939). Endpoint exists and is wired; failure is data-related (stale seed) plus missing None-guard.",
+      "priority": "LOW"
+    }
+  ],
+  "action_items": [
+    "Optional: In run_schedule (server.py ~L939) add a guard `if not unit: raise HTTPException(404, 'Unit not found')` to gracefully handle schedules whose unit was deleted. Not blocking the reported bug fix."
+  ],
+  "success_rate": {"backend": "95%", "frontend": "not tested (backend-only scope)"},
+  "retest_needed": false,
+  "full_testing_deferred": true,
+  "bug_fix_verified": true,
+  "notes": "Core reported bug is FIXED and VERIFIED end-to-end: the SMS PIN and the Units-page invite_code are now the same 6-char alphanumeric string, and both auth flows (tenant-login and tenant-register) accept it. Twilio 21408/invalid-number warnings in logs are expected on trial and are caught."
+}
