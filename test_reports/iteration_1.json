@@ -1,0 +1,53 @@
+{
+  "summary": "Backend endpoints work correctly via curl, but the frontend cannot make authenticated requests. CORS is configured with wildcard '*' which browsers reject for credentialed (cookie-based) requests. As a result, /api/auth/me, /api/work-orders, /api/stats all return 401 in the browser despite login succeeding. Dashboard shows zero work orders and dash stats. Tenant portal (no-auth) works fine.",
+  "tested_scope": ["backend", "frontend", "auth", "integration"],
+  "passed": [
+    "Backend /api/auth/login returns 200 with token + sets HttpOnly cookie",
+    "Backend /api/auth/me with cookie works via curl",
+    "Backend /api/work-orders returns 5 seeded WOs",
+    "Backend /api/units returns 4 units with portal_token",
+    "Backend /api/vendors returns 8 vendors",
+    "Backend /api/stats returns correct counts",
+    "Backend /api/portal/{token} returns unit info (public, no auth needed)",
+    "Frontend /login page loads and form submission redirects to /dashboard",
+    "Frontend tenant portal /report/{token} loads existing WO list",
+    "Frontend tenant 'new issue' submit (Plumbing) creates a WO end-to-end",
+    "Frontend /units, /vendors, /ledger pages render shells"
+  ],
+  "failed": [
+    {
+      "area": "auth / CORS",
+      "issue": "Backend sends 'Access-Control-Allow-Origin: *' AND 'Access-Control-Allow-Credentials' header is missing. Browsers REJECT credentialed requests (cookies) when origin is wildcard. Cookie 'access_token' is set by server but browser does not send it on subsequent requests → /api/auth/me returns 401, dashboard cannot load data.",
+      "evidence": "Console logs from frontend: 'Failed to load resource: 401 at /api/auth/me'. Login response headers show 'access-control-allow-origin: *' with no 'access-control-allow-credentials: true'. Cookie SameSite=lax without Secure.",
+      "priority": "HIGH"
+    },
+    {
+      "area": "auth fallback",
+      "issue": "Login response returns a JWT in body field 'token' but frontend AuthContext/axios does not appear to persist it or send Authorization: Bearer header as a fallback when cookie auth fails. Without cookie working, all authenticated calls fail.",
+      "evidence": "Backend POST /api/auth/login returns {id, email, name, role, token}. Despite this, subsequent calls hit 401 in browser.",
+      "priority": "HIGH"
+    },
+    {
+      "area": "dashboard",
+      "issue": "Dashboard renders but shows '----' for all stats and 'No work orders match these filters' (downstream effect of 401s above). WO list testids wo-{id} therefore not present, blocking work order detail / chat / ledger flow testing.",
+      "evidence": "Screenshot dashboard.png; locator '[data-testid=\"filter-All\"]' multiplied (two All chips for status & category, both with same testid) — minor strict-mode concern but not the root cause; root cause is empty data due to 401.",
+      "priority": "HIGH"
+    },
+    {
+      "area": "testids",
+      "issue": "Two filter chips share data-testid='filter-All' (one for status row, one for category row). Will break strict locator selectors.",
+      "evidence": "Both 'All' buttons visible in dashboard screenshot. Pages/Dashboard.js should differentiate (e.g., filter-status-All vs filter-cat-All).",
+      "priority": "MEDIUM"
+    }
+  ],
+  "action_items": [
+    "Fix CORS in backend: replace 'allow_origins=[\"*\"]' with the actual frontend origin (or set CORS_ORIGINS in .env to the preview URL) AND set allow_credentials=True so the response includes 'Access-Control-Allow-Credentials: true'. With credentials=true, origins MUST NOT be wildcard.",
+    "Alternatively/additionally: have the frontend store the JWT 'token' returned by /api/auth/login in localStorage and attach Authorization: Bearer <token> via axios interceptor as a robust fallback to cookie auth.",
+    "Set cookie attributes appropriately for HTTPS preview: SameSite=None; Secure (so cross-site contexts also work), or keep SameSite=Lax if same-site, but ensure browser actually stores it.",
+    "Disambiguate duplicate data-testid 'filter-All' in Dashboard.js (use filter-status-All and filter-cat-All).",
+    "After fix, retest landlord flow: dashboard data → WO detail tabs (audit/chat/ledger) → dispatch vendor → status updates → chat → ledger entry with GST flag → logout."
+  ],
+  "success_rate": {"backend": "100%", "frontend": "~40% (public/tenant routes only; landlord-authenticated flows blocked)"},
+  "retest_needed": true,
+  "full_testing_deferred": true
+}

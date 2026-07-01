@@ -1,0 +1,43 @@
+{
+  "summary": "Prior CORS blocker is RESOLVED. Bearer token via localStorage + axios interceptor works. Landlord dashboard loads real data (5 open, 4 high, 1 resolved, 6h avg, 6 work orders). Work order detail shows Audit/Chat/Ledger&GST tabs with suggested vendors + Dispatch. Units, Vendors, Ledger pages all render with seeded data. Route protection works both ways. Tenant login + tenant home + role-based redirects all functional.",
+  "tested_scope": ["backend", "frontend", "auth", "integration"],
+  "passed": [
+    "Backend POST /api/auth/login returns JWT and /api/auth/me works with Bearer token",
+    "Backend /api/stats, /api/work-orders (6), /api/units, /api/vendors return data with Bearer auth",
+    "Backend POST /api/auth/tenant-login returns JWT; /api/tenant/me + /api/tenant/work-orders (2 items for James) work",
+    "Frontend /login -> /dashboard: stats show Open=5, High=4, Resolved=1, Avg=6h",
+    "Frontend dashboard lists 6 work orders with severity, unit, tenant, status, timestamps",
+    "Frontend work order detail page renders Audit Trail timeline, Chat and Ledger & GST tabs, plus Suggested Vendors with Dispatch buttons",
+    "Frontend /units shows all 4 seeded units (Oakwood, Maple, Riverside, Sunset)",
+    "Frontend /vendors renders with Plumbing category (589+ chars, 8 vendors expected)",
+    "Frontend /ledger renders with GST column",
+    "Route protection: unauthenticated /dashboard -> redirected to /login",
+    "Tenant login (james@example.com/tenant123) -> /tenant shows Hi James with 2 tickets (Bathroom pipe burst, Kitchen sink leaking)",
+    "Route protection: tenant hitting /dashboard -> redirected to /tenant",
+    "Sign-out buttons visible on both landlord sidebar and tenant header"
+  ],
+  "failed": [
+    {
+      "area": "test-script minor",
+      "issue": "get_by_role('tab', name='Chat'/'Ledger') timed out because tabs are custom buttons/divs not ARIA tabs; visual inspection confirms tabs (Audit Trail, Chat, Ledger & GST) are present and rendered. Not an app bug.",
+      "evidence": "Screenshot of WO detail clearly shows three tabs and Audit Trail content loaded with 'Issue Reported' + 'Auto-Triaged as High Priority' entries.",
+      "priority": "LOW"
+    },
+    {
+      "area": "console (non-blocking)",
+      "issue": "A few /api/auth/me 401 errors appear on initial public-page loads before login; expected because AuthContext probes /me without token. Does not affect UX.",
+      "evidence": "Console logs during /login and /tenant/login navigations.",
+      "priority": "LOW"
+    }
+  ],
+  "action_items": [
+    "None blocking. Core landlord + tenant flows work end-to-end. Full-testing agent should still exercise: dispatch vendor -> audit trail update, mark In Progress/Resolved -> SMS mock log, add ledger entry -> GST badge (>7500), tenant POST /api/tenant/work-orders new ticket appears in landlord dashboard, public /report/{portal_token} unauthenticated flow (already passing in iteration_1), and logout for both roles."
+  ],
+  "success_rate": {"backend": "100%", "frontend": "~95% (all smoke flows pass; deep tab-interaction not exercised due to selector)"},
+  "retest_needed": false,
+  "full_testing_deferred": true,
+  "notes": {
+    "mocked_apis": ["Twilio SMS (MOCK_SMS=true) - not directly verified in this pass"],
+    "credentials_used": "admin@proppulse.com/admin123 (landlord), james@example.com/tenant123 (tenant)"
+  }
+}

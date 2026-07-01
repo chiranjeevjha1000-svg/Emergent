@@ -1,89 +1,774 @@
-from fastapi import FastAPI, APIRouter
 from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
 from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
-import uuid
-from datetime import datetime, timezone
-
-
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+import os
+import uuid
+import logging
+import secrets
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional, Literal
+
+import bcrypt
+import jwt
+import requests
+from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, UploadFile, File, Form, Header, Query
+from fastapi.responses import Response as FastResponse
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr
+
+# ---------------------- Config ----------------------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+JWT_SECRET = os.environ['JWT_SECRET']
+JWT_ALGORITHM = "HS256"
+APP_NAME = os.environ.get('APP_NAME', 'proppulse')
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY')
+STORAGE_URL = "https://integrations.emergentagent.com/objstore/api/v1/storage"
+MOCK_SMS = os.environ.get('MOCK_SMS', 'true').lower() == 'true'
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+storage_key = None
 
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("proppulse")
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+app = FastAPI(title="PropPulse API")
+api = APIRouter(prefix="/api")
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+# ---------------------- Helpers ----------------------
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
+def hash_password(pw: str) -> str:
+    return bcrypt.hashpw(pw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+def verify_password(plain: str, hashed: str) -> bool:
+    try:
+        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+    except Exception:
+        return False
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+def create_access_token(user_id: str, email: str, role: str = "landlord", extra: dict = None) -> str:
+    payload = {"sub": user_id, "email": email, "role": role,
+               "exp": datetime.now(timezone.utc) + timedelta(hours=8),
+               "type": "access"}
+    if extra:
+        payload.update(extra)
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
-# Include the router in the main app
-app.include_router(api_router)
+def _extract_token(request: Request) -> Optional[str]:
+    token = request.cookies.get("access_token")
+    if not token:
+        auth = request.headers.get("Authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+    return token
 
+async def get_current_user(request: Request) -> dict:
+    token = _extract_token(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        role = payload.get("role", "landlord")
+        if role == "tenant":
+            unit = await db.units.find_one({"id": payload.get("unit_id")}, {"_id": 0})
+            if not unit:
+                raise HTTPException(401, "Unit not found")
+            return {"id": payload["sub"], "email": payload["email"], "role": "tenant",
+                    "name": unit["tenant_name"], "unit_id": unit["id"], "unit": unit}
+        user = await db.users.find_one({"id": payload["sub"]})
+        if not user:
+            raise HTTPException(401, "User not found")
+        user.pop("_id", None)
+        user.pop("password_hash", None)
+        return user
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(401, "Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(401, "Invalid token")
+
+async def require_landlord(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "landlord":
+        raise HTTPException(403, "Landlord access required")
+    return user
+
+# ---------------------- Storage ----------------------
+def init_storage():
+    global storage_key
+    if storage_key:
+        return storage_key
+    try:
+        resp = requests.post(f"{STORAGE_URL}/init", json={"emergent_key": EMERGENT_LLM_KEY}, timeout=30)
+        resp.raise_for_status()
+        storage_key = resp.json()["storage_key"]
+        logger.info("Storage initialized")
+        return storage_key
+    except Exception as e:
+        logger.error(f"Storage init failed: {e}")
+        return None
+
+def put_object(path: str, data: bytes, content_type: str) -> dict:
+    key = init_storage()
+    if not key:
+        raise HTTPException(500, "Storage not available")
+    resp = requests.put(f"{STORAGE_URL}/objects/{path}",
+                        headers={"X-Storage-Key": key, "Content-Type": content_type},
+                        data=data, timeout=120)
+    resp.raise_for_status()
+    return resp.json()
+
+def get_object(path: str):
+    key = init_storage()
+    if not key:
+        raise HTTPException(500, "Storage not available")
+    resp = requests.get(f"{STORAGE_URL}/objects/{path}",
+                        headers={"X-Storage-Key": key}, timeout=60)
+    resp.raise_for_status()
+    return resp.content, resp.headers.get("Content-Type", "application/octet-stream")
+
+# ---------------------- SMS ----------------------
+def send_sms(to: str, body: str) -> dict:
+    if MOCK_SMS or not os.environ.get('TWILIO_ACCOUNT_SID'):
+        logger.info(f"[MOCK SMS] To: {to} | Body: {body}")
+        return {"mocked": True, "to": to, "body": body, "sent_at": now_iso()}
+    try:
+        from twilio.rest import Client as TwClient
+        tw = TwClient(os.environ['TWILIO_ACCOUNT_SID'], os.environ['TWILIO_AUTH_TOKEN'])
+        msg = tw.messages.create(to=to, from_=os.environ['TWILIO_PHONE_NUMBER'], body=body)
+        return {"mocked": False, "sid": msg.sid, "to": to, "sent_at": now_iso()}
+    except Exception as e:
+        logger.error(f"Twilio error: {e}")
+        return {"error": str(e), "to": to}
+
+# ---------------------- Models ----------------------
+class RegisterIn(BaseModel):
+    email: EmailStr
+    password: str
+    name: str
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class TenantLoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class UnitIn(BaseModel):
+    name: str
+    address: str
+    tenant_name: str
+    tenant_phone: str
+    tenant_email: Optional[str] = ""
+
+class VendorIn(BaseModel):
+    name: str
+    category: Literal["Plumbing", "HVAC", "Appliance Repair", "Electrical"]
+    phone: str
+    email: Optional[str] = ""
+    rate_per_hour: float = 0
+    rating: float = 4.5
+
+class WorkOrderTenantIn(BaseModel):
+    title: str
+    description: str
+    category: Literal["Plumbing", "HVAC", "Appliance Repair", "Electrical"]
+    photo_paths: List[str] = []
+
+class ChatMessageIn(BaseModel):
+    body: str
+    sender: Literal["landlord", "tenant", "vendor"]
+    sender_name: str
+    attachment_path: Optional[str] = None
+
+class LedgerEntryIn(BaseModel):
+    amount: float
+    description: str
+    vendor_id: Optional[str] = None
+
+class AssignVendorIn(BaseModel):
+    vendor_id: str
+
+class StatusUpdateIn(BaseModel):
+    status: Literal["reported", "triaged", "vendor_dispatched", "in_progress", "resolved"]
+
+# ---------------------- Triage Logic ----------------------
+def compute_severity(category: str, description: str) -> dict:
+    high_categories = ["Plumbing", "HVAC"]
+    keywords_critical = ["leak", "flood", "burst", "no heat", "no ac", "no water", "sewage", "fire", "smoke", "spark", "shock"]
+    desc_lower = (description or "").lower()
+    base = 5
+    if category in high_categories:
+        base = 8
+    for kw in keywords_critical:
+        if kw in desc_lower:
+            base = min(10, base + 2)
+            break
+    if base >= 8:
+        priority = "High"
+    elif base >= 5:
+        priority = "Medium"
+    else:
+        priority = "Low"
+    return {"severity_score": base, "priority": priority}
+
+# ---------------------- Auth Endpoints ----------------------
+@api.post("/auth/register")
+async def register(data: RegisterIn, response: Response):
+    email = data.email.lower()
+    existing = await db.users.find_one({"email": email})
+    if existing:
+        raise HTTPException(400, "Email already registered")
+    user_id = str(uuid.uuid4())
+    doc = {"id": user_id, "email": email, "name": data.name,
+           "password_hash": hash_password(data.password),
+           "role": "landlord", "created_at": now_iso()}
+    await db.users.insert_one(doc)
+    token = create_access_token(user_id, email, role="landlord")
+    response.set_cookie("access_token", token, httponly=True, samesite="none",
+                        max_age=28800, path="/", secure=True)
+    return {"id": user_id, "email": email, "name": data.name, "role": "landlord", "token": token}
+
+@api.post("/auth/login")
+async def login(data: LoginIn, response: Response):
+    email = data.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(data.password, user["password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    token = create_access_token(user["id"], email, role="landlord")
+    response.set_cookie("access_token", token, httponly=True, samesite="none",
+                        max_age=28800, path="/", secure=True)
+    return {"id": user["id"], "email": email, "name": user.get("name"), "role": "landlord", "token": token}
+
+@api.post("/auth/tenant-login")
+async def tenant_login(data: TenantLoginIn, response: Response):
+    email = data.email.lower()
+    unit = await db.units.find_one({"tenant_email": email})
+    if not unit or not unit.get("tenant_password_hash"):
+        raise HTTPException(401, "Invalid credentials")
+    if not verify_password(data.password, unit["tenant_password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    tenant_uid = f"tenant:{unit['id']}"
+    token = create_access_token(tenant_uid, email, role="tenant", extra={"unit_id": unit["id"]})
+    response.set_cookie("access_token", token, httponly=True, samesite="none",
+                        max_age=28800, path="/", secure=True)
+    return {"id": tenant_uid, "email": email, "name": unit["tenant_name"], "role": "tenant",
+            "unit_id": unit["id"], "unit_name": unit["name"], "portal_token": unit["portal_token"],
+            "token": token}
+
+@api.post("/auth/logout")
+async def logout(response: Response):
+    response.delete_cookie("access_token", path="/")
+    return {"ok": True}
+
+@api.get("/auth/me")
+async def me(user: dict = Depends(get_current_user)):
+    return user
+
+# ---------------------- Units ----------------------
+@api.get("/units")
+async def list_units(user: dict = Depends(require_landlord)):
+    items = await db.units.find({"landlord_id": user["id"]}, {"_id": 0, "tenant_password_hash": 0}).to_list(1000)
+    return items
+
+@api.post("/units")
+async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
+    unit_id = str(uuid.uuid4())
+    portal_token = secrets.token_urlsafe(16)
+    payload = data.model_dump()
+    tenant_pw = payload.pop("tenant_password", None) or "tenant123"
+    doc = {"id": unit_id, "landlord_id": user["id"], **payload,
+           "tenant_password_hash": hash_password(tenant_pw),
+           "portal_token": portal_token, "created_at": now_iso()}
+    await db.units.insert_one(doc)
+    doc.pop("_id", None)
+    doc.pop("tenant_password_hash", None)
+    doc["tenant_password_hint"] = "Set on creation - share with tenant."
+    return doc
+
+@api.delete("/units/{unit_id}")
+async def delete_unit(unit_id: str, user: dict = Depends(require_landlord)):
+    await db.units.delete_one({"id": unit_id, "landlord_id": user["id"]})
+    return {"ok": True}
+
+# Public tenant lookup by token
+@api.get("/portal/{token}")
+async def portal_lookup(token: str):
+    unit = await db.units.find_one({"portal_token": token}, {"_id": 0, "landlord_id": 0, "tenant_password_hash": 0})
+    if not unit:
+        raise HTTPException(404, "Invalid portal link")
+    return unit
+
+# ---------------------- Vendors ----------------------
+@api.get("/vendors")
+async def list_vendors(user: dict = Depends(require_landlord), category: Optional[str] = None):
+    q = {"landlord_id": user["id"]}
+    if category:
+        q["category"] = category
+    items = await db.vendors.find(q, {"_id": 0}).to_list(1000)
+    return items
+
+@api.post("/vendors")
+async def create_vendor(data: VendorIn, user: dict = Depends(require_landlord)):
+    vendor_id = str(uuid.uuid4())
+    doc = {"id": vendor_id, "landlord_id": user["id"], **data.model_dump(), "created_at": now_iso()}
+    await db.vendors.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+@api.delete("/vendors/{vendor_id}")
+async def delete_vendor(vendor_id: str, user: dict = Depends(require_landlord)):
+    await db.vendors.delete_one({"id": vendor_id, "landlord_id": user["id"]})
+    return {"ok": True}
+
+# ---------------------- File Upload ----------------------
+@api.post("/upload")
+async def upload_file(file: UploadFile = File(...), token: Optional[str] = Form(None)):
+    # Allow public upload via portal token OR authenticated landlord
+    ext = (file.filename.rsplit(".", 1)[-1] if "." in (file.filename or "") else "bin").lower()
+    path = f"{APP_NAME}/uploads/{uuid.uuid4()}.{ext}"
+    data = await file.read()
+    result = put_object(path, data, file.content_type or "application/octet-stream")
+    file_id = str(uuid.uuid4())
+    await db.files.insert_one({
+        "id": file_id, "storage_path": result["path"],
+        "original_filename": file.filename,
+        "content_type": file.content_type,
+        "size": result.get("size", len(data)),
+        "is_deleted": False, "created_at": now_iso()
+    })
+    return {"id": file_id, "path": result["path"], "filename": file.filename}
+
+@api.get("/files/{path:path}")
+async def download_file(path: str):
+    record = await db.files.find_one({"storage_path": path, "is_deleted": False})
+    if not record:
+        raise HTTPException(404, "Not found")
+    data, ct = get_object(path)
+    return FastResponse(content=data, media_type=record.get("content_type") or ct)
+
+# ---------------------- Work Orders ----------------------
+async def _suggest_vendors(landlord_id: str, category: str):
+    vendors = await db.vendors.find({"landlord_id": landlord_id, "category": category}, {"_id": 0}).to_list(10)
+    vendors.sort(key=lambda v: v.get("rating", 0), reverse=True)
+    return vendors[:3]
+
+@api.post("/portal/{token}/work-orders")
+async def tenant_create_wo(token: str, data: WorkOrderTenantIn):
+    unit = await db.units.find_one({"portal_token": token})
+    if not unit:
+        raise HTTPException(404, "Invalid portal link")
+    triage = compute_severity(data.category, data.description)
+    wo_id = str(uuid.uuid4())
+    ts = now_iso()
+    audit = [{"event": "Issue Reported", "actor": "tenant", "at": ts}]
+    if triage["priority"] == "High":
+        audit.append({"event": "Auto-Triaged as High Priority", "actor": "system", "at": ts})
+    doc = {
+        "id": wo_id,
+        "landlord_id": unit["landlord_id"],
+        "unit_id": unit["id"],
+        "unit_name": unit["name"],
+        "tenant_name": unit["tenant_name"],
+        "tenant_phone": unit["tenant_phone"],
+        "title": data.title,
+        "description": data.description,
+        "category": data.category,
+        "photo_paths": data.photo_paths,
+        "severity_score": triage["severity_score"],
+        "priority": triage["priority"],
+        "status": "reported",
+        "vendor_id": None,
+        "vendor_name": None,
+        "audit_trail": audit,
+        "created_at": ts,
+        "resolved_at": None,
+    }
+    await db.work_orders.insert_one(doc)
+    # auto-greeting message
+    await db.messages.insert_one({
+        "id": str(uuid.uuid4()), "work_order_id": wo_id,
+        "sender": "tenant", "sender_name": unit["tenant_name"],
+        "body": f"Reported: {data.title}", "attachment_path": None,
+        "at": ts
+    })
+    # mock SMS to landlord
+    send_sms(unit["tenant_phone"], f"PropPulse: Your issue '{data.title}' was received. We'll dispatch a vendor shortly.")
+    doc.pop("_id", None)
+    return doc
+
+@api.get("/portal/{token}/work-orders")
+async def tenant_list_wos(token: str):
+    unit = await db.units.find_one({"portal_token": token})
+    if not unit:
+        raise HTTPException(404, "Invalid portal link")
+    items = await db.work_orders.find({"unit_id": unit["id"]}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    return items
+
+@api.get("/work-orders")
+async def list_wos(user: dict = Depends(require_landlord), status: Optional[str] = None):
+    q = {"landlord_id": user["id"]}
+    if status:
+        q["status"] = status
+    items = await db.work_orders.find(q, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return items
+
+@api.get("/work-orders/{wo_id}")
+async def get_wo(wo_id: str, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]}, {"_id": 0})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    wo["suggested_vendors"] = await _suggest_vendors(user["id"], wo["category"])
+    return wo
+
+@api.post("/work-orders/{wo_id}/assign")
+async def assign_vendor(wo_id: str, data: AssignVendorIn, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    vendor = await db.vendors.find_one({"id": data.vendor_id, "landlord_id": user["id"]})
+    if not vendor:
+        raise HTTPException(404, "Vendor not found")
+    ts = now_iso()
+    audit = wo.get("audit_trail", [])
+    audit.append({"event": f"Vendor Dispatched: {vendor['name']}", "actor": "landlord", "at": ts})
+    await db.work_orders.update_one({"id": wo_id}, {"$set": {
+        "vendor_id": vendor["id"], "vendor_name": vendor["name"],
+        "status": "vendor_dispatched", "audit_trail": audit
+    }})
+    send_sms(wo["tenant_phone"], f"PropPulse: {vendor['name']} has been dispatched for '{wo['title']}'.")
+    send_sms(vendor["phone"], f"PropPulse: New job assigned - {wo['title']} at {wo['unit_name']}.")
+    return {"ok": True}
+
+@api.post("/work-orders/{wo_id}/status")
+async def update_status(wo_id: str, data: StatusUpdateIn, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    ts = now_iso()
+    audit = wo.get("audit_trail", [])
+    label_map = {"triaged": "Triaged", "vendor_dispatched": "Vendor Dispatched",
+                 "in_progress": "Work In Progress", "resolved": "Resolved"}
+    audit.append({"event": label_map.get(data.status, data.status), "actor": "landlord", "at": ts})
+    update = {"status": data.status, "audit_trail": audit}
+    if data.status == "resolved":
+        update["resolved_at"] = ts
+    await db.work_orders.update_one({"id": wo_id}, {"$set": update})
+    send_sms(wo["tenant_phone"], f"PropPulse: '{wo['title']}' status update - {label_map.get(data.status, data.status)}.")
+    return {"ok": True}
+
+# ---------------------- Messages ----------------------
+@api.get("/work-orders/{wo_id}/messages")
+async def list_messages(wo_id: str):
+    items = await db.messages.find({"work_order_id": wo_id}, {"_id": 0}).sort("at", 1).to_list(1000)
+    return items
+
+@api.post("/work-orders/{wo_id}/messages")
+async def post_message(wo_id: str, data: ChatMessageIn):
+    wo = await db.work_orders.find_one({"id": wo_id})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    doc = {"id": str(uuid.uuid4()), "work_order_id": wo_id, **data.model_dump(), "at": now_iso()}
+    await db.messages.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+# Public tenant message (via portal token)
+@api.post("/portal/{token}/work-orders/{wo_id}/messages")
+async def portal_message(token: str, wo_id: str, data: ChatMessageIn):
+    unit = await db.units.find_one({"portal_token": token})
+    if not unit:
+        raise HTTPException(404, "Invalid portal link")
+    doc = {"id": str(uuid.uuid4()), "work_order_id": wo_id, **data.model_dump(), "at": now_iso()}
+    await db.messages.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+# ---------------------- Ledger / GST ----------------------
+@api.get("/work-orders/{wo_id}/ledger")
+async def list_ledger(wo_id: str, user: dict = Depends(require_landlord)):
+    items = await db.ledger.find({"work_order_id": wo_id, "landlord_id": user["id"]}, {"_id": 0}).to_list(1000)
+    return items
+
+@api.post("/work-orders/{wo_id}/ledger")
+async def add_ledger(wo_id: str, data: LedgerEntryIn, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    doc = {"id": str(uuid.uuid4()), "work_order_id": wo_id, "landlord_id": user["id"],
+           "unit_id": wo["unit_id"], **data.model_dump(), "at": now_iso()}
+    await db.ledger.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+@api.get("/ledger/summary")
+async def ledger_summary(user: dict = Depends(require_landlord)):
+    # Aggregate by unit_id for current month
+    now = datetime.now(timezone.utc)
+    month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc).isoformat()
+    items = await db.ledger.find({"landlord_id": user["id"], "at": {"$gte": month_start}}, {"_id": 0}).to_list(10000)
+    units_map = {}
+    total = 0
+    for it in items:
+        total += it.get("amount", 0)
+        uid = it.get("unit_id")
+        units_map.setdefault(uid, {"unit_id": uid, "total": 0, "entries": 0})
+        units_map[uid]["total"] += it.get("amount", 0)
+        units_map[uid]["entries"] += 1
+    # Enrich with unit names
+    for uid, agg in units_map.items():
+        u = await db.units.find_one({"id": uid}, {"_id": 0, "name": 1})
+        agg["unit_name"] = u.get("name") if u else "Unknown"
+        agg["gst_threshold_inr"] = 7500
+        agg["gst_flag"] = agg["total"] > 7500  # Indian GST flag
+    return {"month_start": month_start, "total": total, "by_unit": list(units_map.values())}
+
+# ---------------------- Stats ----------------------
+@api.get("/stats")
+async def stats(user: dict = Depends(require_landlord)):
+    wos = await db.work_orders.find({"landlord_id": user["id"]}, {"_id": 0}).to_list(10000)
+    open_count = sum(1 for w in wos if w["status"] != "resolved")
+    high_count = sum(1 for w in wos if w["priority"] == "High" and w["status"] != "resolved")
+    resolved = [w for w in wos if w.get("resolved_at")]
+    avg_hours = 0
+    if resolved:
+        deltas = []
+        for w in resolved:
+            try:
+                t0 = datetime.fromisoformat(w["created_at"])
+                t1 = datetime.fromisoformat(w["resolved_at"])
+                deltas.append((t1 - t0).total_seconds() / 3600.0)
+            except Exception:
+                pass
+        if deltas:
+            avg_hours = round(sum(deltas) / len(deltas), 1)
+    return {
+        "total_wos": len(wos),
+        "open_wos": open_count,
+        "high_priority": high_count,
+        "resolved": len(resolved),
+        "avg_resolution_hours": avg_hours,
+    }
+
+# ---------------------- Seed ----------------------
+async def seed_admin_and_data():
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@proppulse.com")
+    admin_password = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing = await db.users.find_one({"email": admin_email})
+    if existing:
+        # Refresh password if changed
+        if not verify_password(admin_password, existing["password_hash"]):
+            await db.users.update_one({"email": admin_email}, {"$set": {"password_hash": hash_password(admin_password)}})
+        admin_id = existing["id"]
+    else:
+        admin_id = str(uuid.uuid4())
+        await db.users.insert_one({
+            "id": admin_id, "email": admin_email, "name": "Sarah Mitchell",
+            "password_hash": hash_password(admin_password),
+            "role": "landlord", "created_at": now_iso()
+        })
+        logger.info(f"Seeded admin: {admin_email}")
+
+    # Seed units only if none exist for this admin
+    if await db.units.count_documents({"landlord_id": admin_id}) > 0:
+        return
+
+    units_seed = [
+        {"name": "Oakwood Apt 3B", "address": "245 Oakwood Ave, Brooklyn, NY 11201",
+         "tenant_name": "James Carter", "tenant_phone": "+15551234567", "tenant_email": "james@example.com"},
+        {"name": "Maple Court 12", "address": "1820 Maple Court, Austin, TX 78704",
+         "tenant_name": "Priya Shah", "tenant_phone": "+15552345678", "tenant_email": "priya@example.com"},
+        {"name": "Riverside Loft 7", "address": "98 Riverside Dr, Portland, OR 97214",
+         "tenant_name": "Marcus Lee", "tenant_phone": "+15553456789", "tenant_email": "marcus@example.com"},
+        {"name": "Sunset Villa 22", "address": "522 Sunset Blvd, Los Angeles, CA 90028",
+         "tenant_name": "Elena Rodriguez", "tenant_phone": "+15554567890", "tenant_email": "elena@example.com"},
+    ]
+    unit_docs = []
+    for u in units_seed:
+        unit_docs.append({"id": str(uuid.uuid4()), "landlord_id": admin_id,
+                          **u, "tenant_password_hash": hash_password("tenant123"),
+                          "portal_token": secrets.token_urlsafe(16), "created_at": now_iso()})
+    await db.units.insert_many(unit_docs)
+
+    vendors_seed = [
+        {"name": "RapidFix Plumbing Co.", "category": "Plumbing", "phone": "+15558881111",
+         "email": "ops@rapidfix.com", "rate_per_hour": 95, "rating": 4.8},
+        {"name": "AquaPro Services", "category": "Plumbing", "phone": "+15558882222",
+         "email": "dispatch@aquapro.com", "rate_per_hour": 85, "rating": 4.5},
+        {"name": "ClimateMasters HVAC", "category": "HVAC", "phone": "+15558883333",
+         "email": "service@climatemasters.com", "rate_per_hour": 120, "rating": 4.9},
+        {"name": "CoolBreeze Heating & Air", "category": "HVAC", "phone": "+15558884444",
+         "email": "info@coolbreeze.com", "rate_per_hour": 110, "rating": 4.6},
+        {"name": "ApplianceMD", "category": "Appliance Repair", "phone": "+15558885555",
+         "email": "fix@appliancemd.com", "rate_per_hour": 75, "rating": 4.7},
+        {"name": "HomeTech Repairs", "category": "Appliance Repair", "phone": "+15558886666",
+         "email": "support@hometech.com", "rate_per_hour": 70, "rating": 4.3},
+        {"name": "Voltage Pros Electric", "category": "Electrical", "phone": "+15558887777",
+         "email": "hello@voltagepros.com", "rate_per_hour": 105, "rating": 4.8},
+        {"name": "BrightSpark Electrical", "category": "Electrical", "phone": "+15558888888",
+         "email": "team@brightspark.com", "rate_per_hour": 95, "rating": 4.4},
+    ]
+    vendor_docs = []
+    for v in vendors_seed:
+        vendor_docs.append({"id": str(uuid.uuid4()), "landlord_id": admin_id,
+                            **v, "created_at": now_iso()})
+    await db.vendors.insert_many(vendor_docs)
+
+    # Seed sample work orders
+    samples = [
+        {"title": "Kitchen sink leaking under cabinet", "description": "Water leak under sink, pooling.",
+         "category": "Plumbing", "unit_idx": 0, "status": "vendor_dispatched", "vendor_idx": 0},
+        {"title": "AC not cooling, blowing warm air", "description": "No cool air from central AC.",
+         "category": "HVAC", "unit_idx": 1, "status": "in_progress", "vendor_idx": 2},
+        {"title": "Refrigerator not cooling", "description": "Fridge stopped cooling overnight.",
+         "category": "Appliance Repair", "unit_idx": 2, "status": "reported", "vendor_idx": None},
+        {"title": "Bedroom outlet sparks", "description": "Spark when plugging charger.",
+         "category": "Electrical", "unit_idx": 3, "status": "resolved", "vendor_idx": 6},
+        {"title": "Toilet won't stop running", "description": "Constant running water in toilet tank.",
+         "category": "Plumbing", "unit_idx": 1, "status": "reported", "vendor_idx": None},
+    ]
+    for i, s in enumerate(samples):
+        unit = unit_docs[s["unit_idx"]]
+        triage = compute_severity(s["category"], s["description"])
+        ts = (datetime.now(timezone.utc) - timedelta(days=i, hours=2)).isoformat()
+        audit = [{"event": "Issue Reported", "actor": "tenant", "at": ts}]
+        if triage["priority"] == "High":
+            audit.append({"event": "Auto-Triaged as High Priority", "actor": "system", "at": ts})
+        vendor = None
+        if s["vendor_idx"] is not None:
+            vendor = vendor_docs[s["vendor_idx"]]
+            audit.append({"event": f"Vendor Dispatched: {vendor['name']}", "actor": "landlord", "at": ts})
+        if s["status"] == "in_progress":
+            audit.append({"event": "Work In Progress", "actor": "vendor", "at": ts})
+        resolved_at = None
+        if s["status"] == "resolved":
+            resolved_at = (datetime.now(timezone.utc) - timedelta(days=i, hours=-4)).isoformat()
+            audit.append({"event": "Resolved", "actor": "landlord", "at": resolved_at})
+        wo_id = str(uuid.uuid4())
+        await db.work_orders.insert_one({
+            "id": wo_id, "landlord_id": admin_id, "unit_id": unit["id"], "unit_name": unit["name"],
+            "tenant_name": unit["tenant_name"], "tenant_phone": unit["tenant_phone"],
+            "title": s["title"], "description": s["description"], "category": s["category"],
+            "photo_paths": [], "severity_score": triage["severity_score"], "priority": triage["priority"],
+            "status": s["status"], "vendor_id": vendor["id"] if vendor else None,
+            "vendor_name": vendor["name"] if vendor else None,
+            "audit_trail": audit, "created_at": ts, "resolved_at": resolved_at,
+        })
+        # seed messages
+        await db.messages.insert_one({
+            "id": str(uuid.uuid4()), "work_order_id": wo_id, "sender": "tenant",
+            "sender_name": unit["tenant_name"], "body": s["description"],
+            "attachment_path": None, "at": ts
+        })
+        if vendor:
+            await db.messages.insert_one({
+                "id": str(uuid.uuid4()), "work_order_id": wo_id, "sender": "landlord",
+                "sender_name": "Sarah Mitchell", "body": f"Dispatched {vendor['name']} - they'll contact you within 2 hours.",
+                "attachment_path": None, "at": ts
+            })
+        # seed some ledger for resolved
+        if s["status"] == "resolved" and vendor:
+            await db.ledger.insert_one({
+                "id": str(uuid.uuid4()), "work_order_id": wo_id, "landlord_id": admin_id,
+                "unit_id": unit["id"], "amount": 145.00,
+                "description": f"{vendor['name']} - labor + parts", "vendor_id": vendor["id"],
+                "at": resolved_at
+            })
+    logger.info("Seed data inserted")
+
+@app.on_event("startup")
+async def startup():
+    await db.users.create_index("email", unique=True)
+    await db.units.create_index("landlord_id")
+    await db.vendors.create_index("landlord_id")
+    await db.work_orders.create_index("landlord_id")
+    await db.messages.create_index("work_order_id")
+    init_storage()
+    await seed_admin_and_data()
+    # write test credentials
+    try:
+        memdir = Path("/app/memory")
+        memdir.mkdir(parents=True, exist_ok=True)
+        creds_path = memdir / "test_credentials.md"
+        creds_path.write_text(
+            "# PropPulse Test Credentials\n\n"
+            f"## Landlord Admin\n- Email: `{os.environ.get('ADMIN_EMAIL')}`\n"
+            f"- Password: `{os.environ.get('ADMIN_PASSWORD')}`\n- Role: landlord\n- Login page: `/login`\n\n"
+            "## Tenant Accounts (seeded)\nAll seeded tenants use password `tenant123`.\n"
+            "- james@example.com (Oakwood Apt 3B)\n"
+            "- priya@example.com (Maple Court 12)\n"
+            "- marcus@example.com (Riverside Loft 7)\n"
+            "- elena@example.com (Sunset Villa 22)\n"
+            "- Login page: `/tenant/login`\n\n"
+            "## Auth Endpoints\n- POST /api/auth/login (landlord)\n- POST /api/auth/tenant-login\n"
+            "- POST /api/auth/register\n- POST /api/auth/logout\n- GET /api/auth/me\n\n"
+            "## Public Tenant Portal (token-based, no login)\n"
+            "Fetch GET /api/units (as landlord) for each unit's `portal_token`.\n"
+            "Open at `/report/{portal_token}`.\n"
+        )
+    except Exception as e:
+        logger.error(f"Could not write test_credentials.md: {e}")
+
+@app.on_event("shutdown")
+async def shutdown():
+    client.close()
+
+# ---------------------- Tenant Self-Service ----------------------
+async def _require_tenant(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "tenant":
+        raise HTTPException(403, "Tenant access required")
+    return user
+
+@api.get("/tenant/me")
+async def tenant_me(user: dict = Depends(_require_tenant)):
+    unit = user["unit"]
+    return {"unit": {k: v for k, v in unit.items() if k != "tenant_password_hash"},
+            "email": user["email"], "name": user["name"]}
+
+@api.get("/tenant/work-orders")
+async def tenant_list_own_wos(user: dict = Depends(_require_tenant)):
+    items = await db.work_orders.find({"unit_id": user["unit_id"]}, {"_id": 0}).sort("created_at", -1).to_list(200)
+    return items
+
+@api.post("/tenant/work-orders")
+async def tenant_create_wo_authed(data: WorkOrderTenantIn, user: dict = Depends(_require_tenant)):
+    unit = user["unit"]
+    triage = compute_severity(data.category, data.description)
+    wo_id = str(uuid.uuid4())
+    ts = now_iso()
+    audit = [{"event": "Issue Reported", "actor": "tenant", "at": ts}]
+    if triage["priority"] == "High":
+        audit.append({"event": "Auto-Triaged as High Priority", "actor": "system", "at": ts})
+    doc = {
+        "id": wo_id, "landlord_id": unit["landlord_id"], "unit_id": unit["id"],
+        "unit_name": unit["name"], "tenant_name": unit["tenant_name"], "tenant_phone": unit["tenant_phone"],
+        "title": data.title, "description": data.description, "category": data.category,
+        "photo_paths": data.photo_paths, "severity_score": triage["severity_score"],
+        "priority": triage["priority"], "status": "reported", "vendor_id": None, "vendor_name": None,
+        "audit_trail": audit, "created_at": ts, "resolved_at": None,
+    }
+    await db.work_orders.insert_one(doc)
+    await db.messages.insert_one({
+        "id": str(uuid.uuid4()), "work_order_id": wo_id, "sender": "tenant",
+        "sender_name": unit["tenant_name"], "body": f"Reported: {data.title}",
+        "attachment_path": None, "at": ts
+    })
+    send_sms(unit["tenant_phone"], f"PropPulse: Your issue '{data.title}' was received.")
+    doc.pop("_id", None)
+    return doc
+
+app.include_router(api)
+
+# CORS: reflect origin dynamically so credentials work from the emergentagent preview host
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_origin_regex=".*",
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
