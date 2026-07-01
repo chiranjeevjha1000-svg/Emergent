@@ -7,6 +7,10 @@ import Login from "./pages/Login";
 import Register from "./pages/Register";
 import TenantLogin from "./pages/TenantLogin";
 import TenantHome from "./pages/TenantHome";
+import TenantRegister from "./pages/TenantRegister";
+import VendorLogin from "./pages/VendorLogin";
+import VendorHome from "./pages/VendorHome";
+import Schedules from "./pages/Schedules";
 import Dashboard from "./pages/Dashboard";
 import WorkOrderDetail from "./pages/WorkOrderDetail";
 import Vendors from "./pages/Vendors";
@@ -35,8 +39,12 @@ function App() {
           <Route path="/login" element={<Login />} />
           <Route path="/register" element={<Register />} />
           <Route path="/tenant/login" element={<TenantLogin />} />
+          <Route path="/tenant/register" element={<TenantRegister />} />
           <Route path="/tenant" element={<Protected role="tenant"><TenantHome /></Protected>} />
+          <Route path="/vendor/login" element={<VendorLogin />} />
+          <Route path="/vendor" element={<Protected role="vendor"><VendorHome /></Protected>} />
           <Route path="/dashboard" element={<Protected role="landlord"><Dashboard /></Protected>} />
+          <Route path="/schedules" element={<Protected role="landlord"><Schedules /></Protected>} />
           <Route path="/work-orders/:id" element={<Protected role="landlord"><WorkOrderDetail /></Protected>} />
           <Route path="/vendors" element={<Protected role="landlord"><Vendors /></Protected>} />
           <Route path="/units" element={<Protected role="landlord"><Units /></Protected>} />

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertTriangle, Clock, CheckCircle2, TrendingUp, Filter } from "lucide-react";
-import { api, statusLabel, priorityClass, fmtTime, CATEGORIES } from "../lib/api";
+import { api, statusLabel, priorityClass, fmtTime, CATEGORIES, slaInfo } from "../lib/api";
 import Shell from "./Shell";
 
 export default function Dashboard() {
@@ -66,6 +66,7 @@ export default function Dashboard() {
             </div>
             <div className="md:col-span-2">
               <span className={priorityClass(w.priority)}>{w.priority}</span>
+              {(() => { const s = slaInfo(w); return s ? <span className={`${s.cls} ml-2`} data-testid={`sla-${w.id}`}>{s.label}</span> : null; })()}
             </div>
             <div className="md:col-span-2 text-right">
               <div className="pp-label">{statusLabel(w.status)}</div>

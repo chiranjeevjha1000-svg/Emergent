@@ -52,6 +52,19 @@ export function fmtTime(iso) {
   } catch { return iso; }
 }
 
+export function slaInfo(wo) {
+  // 24h target — computed only for non-resolved tickets
+  if (!wo || wo.status === "resolved" || !wo.created_at) return null;
+  try {
+    const start = new Date(wo.created_at).getTime();
+    const elapsedHrs = (Date.now() - start) / 3600000;
+    const remainingHrs = 24 - elapsedHrs;
+    if (remainingHrs > 6) return { label: "On Track", cls: "pp-badge pp-badge-low", hrs: Math.round(remainingHrs) };
+    if (remainingHrs > 0) return { label: `SLA ${Math.round(remainingHrs)}h left`, cls: "pp-badge pp-badge-medium", hrs: Math.round(remainingHrs) };
+    return { label: `SLA breached +${Math.round(-remainingHrs)}h`, cls: "pp-badge pp-badge-high", hrs: Math.round(-remainingHrs) };
+  } catch { return null; }
+}
+
 export function fileUrl(path) {
   return `${API}/files/${path}`;
 }

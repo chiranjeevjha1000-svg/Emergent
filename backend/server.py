@@ -81,6 +81,12 @@ async def get_current_user(request: Request) -> dict:
                 raise HTTPException(401, "Unit not found")
             return {"id": payload["sub"], "email": payload["email"], "role": "tenant",
                     "name": unit["tenant_name"], "unit_id": unit["id"], "unit": unit}
+        if role == "vendor":
+            vendor = await db.vendors.find_one({"id": payload.get("vendor_id")}, {"_id": 0, "password_hash": 0})
+            if not vendor:
+                raise HTTPException(401, "Vendor not found")
+            return {"id": payload["sub"], "email": payload["email"], "role": "vendor",
+                    "name": vendor["name"], "vendor_id": vendor["id"], "vendor": vendor}
         user = await db.users.find_one({"id": payload["sub"]})
         if not user:
             raise HTTPException(401, "User not found")
@@ -159,6 +165,28 @@ class TenantLoginIn(BaseModel):
     email: EmailStr
     password: str
 
+class VendorLoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+class TenantRegisterIn(BaseModel):
+    email: EmailStr
+    password: str
+    invite_code: str
+
+class VendorRegisterIn(BaseModel):
+    email: EmailStr
+    password: str
+    invite_code: str
+
+class ScheduleIn(BaseModel):
+    unit_id: str
+    title: str
+    description: Optional[str] = ""
+    category: Literal["Plumbing", "HVAC", "Appliance Repair", "Electrical"]
+    interval_days: int
+    next_run: Optional[str] = None
+
 class UnitIn(BaseModel):
     name: str
     address: str
@@ -173,6 +201,7 @@ class VendorIn(BaseModel):
     email: Optional[str] = ""
     rate_per_hour: float = 0
     rating: float = 4.5
+    password: Optional[str] = None
 
 class WorkOrderTenantIn(BaseModel):
     title: str
@@ -280,15 +309,16 @@ async def list_units(user: dict = Depends(require_landlord)):
 async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
     unit_id = str(uuid.uuid4())
     portal_token = secrets.token_urlsafe(16)
+    invite_code = secrets.token_urlsafe(6)
     payload = data.model_dump()
     tenant_pw = payload.pop("tenant_password", None) or "tenant123"
     doc = {"id": unit_id, "landlord_id": user["id"], **payload,
            "tenant_password_hash": hash_password(tenant_pw),
-           "portal_token": portal_token, "created_at": now_iso()}
+           "portal_token": portal_token, "invite_code": invite_code,
+           "email_registered": False, "created_at": now_iso()}
     await db.units.insert_one(doc)
     doc.pop("_id", None)
     doc.pop("tenant_password_hash", None)
-    doc["tenant_password_hint"] = "Set on creation - share with tenant."
     return doc
 
 @api.delete("/units/{unit_id}")
@@ -310,15 +340,21 @@ async def list_vendors(user: dict = Depends(require_landlord), category: Optiona
     q = {"landlord_id": user["id"]}
     if category:
         q["category"] = category
-    items = await db.vendors.find(q, {"_id": 0}).to_list(1000)
+    items = await db.vendors.find(q, {"_id": 0, "password_hash": 0}).to_list(1000)
     return items
 
 @api.post("/vendors")
 async def create_vendor(data: VendorIn, user: dict = Depends(require_landlord)):
     vendor_id = str(uuid.uuid4())
-    doc = {"id": vendor_id, "landlord_id": user["id"], **data.model_dump(), "created_at": now_iso()}
+    payload = data.model_dump()
+    pw = payload.pop("password", None) or "vendor123"
+    invite_code = secrets.token_urlsafe(6)
+    doc = {"id": vendor_id, "landlord_id": user["id"], **payload,
+           "password_hash": hash_password(pw), "invite_code": invite_code,
+           "email_registered": False, "created_at": now_iso()}
     await db.vendors.insert_one(doc)
     doc.pop("_id", None)
+    doc.pop("password_hash", None)
     return doc
 
 @api.delete("/vendors/{vendor_id}")
@@ -718,7 +754,8 @@ async def startup():
 async def shutdown():
     client.close()
 
-# ---------------------- Tenant Self-Service ----------------------
+app.include_router(api)
+
 async def _require_tenant(user: dict = Depends(get_current_user)) -> dict:
     if user.get("role") != "tenant":
         raise HTTPException(403, "Tenant access required")
@@ -761,6 +798,135 @@ async def tenant_create_wo_authed(data: WorkOrderTenantIn, user: dict = Depends(
     send_sms(unit["tenant_phone"], f"PropPulse: Your issue '{data.title}' was received.")
     doc.pop("_id", None)
     return doc
+
+# ---------------------- Vendor Auth & Portal ----------------------
+async def _require_vendor(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "vendor":
+        raise HTTPException(403, "Vendor access required")
+    return user
+
+async def _require_tenant(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "tenant":
+        raise HTTPException(403, "Tenant access required")
+    return user
+
+@api.post("/auth/vendor-login")
+async def vendor_login(data: VendorLoginIn, response: Response):
+    email = data.email.lower()
+    vendor = await db.vendors.find_one({"email": email})
+    if not vendor or not vendor.get("password_hash") or not verify_password(data.password, vendor["password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    vuid = f"vendor:{vendor['id']}"
+    token = create_access_token(vuid, email, role="vendor", extra={"vendor_id": vendor["id"]})
+    response.set_cookie("access_token", token, httponly=True, samesite="none", max_age=28800, path="/", secure=True)
+    return {"id": vuid, "email": email, "name": vendor["name"], "role": "vendor",
+            "vendor_id": vendor["id"], "category": vendor["category"], "token": token}
+
+@api.post("/auth/vendor-register")
+async def vendor_register(data: VendorRegisterIn, response: Response):
+    email = data.email.lower()
+    vendor = await db.vendors.find_one({"invite_code": data.invite_code})
+    if not vendor:
+        raise HTTPException(400, "Invalid invite code")
+    if vendor.get("email_registered"):
+        raise HTTPException(400, "Invite already used")
+    await db.vendors.update_one({"id": vendor["id"]}, {"$set": {
+        "email": email, "password_hash": hash_password(data.password), "email_registered": True
+    }})
+    vuid = f"vendor:{vendor['id']}"
+    token = create_access_token(vuid, email, role="vendor", extra={"vendor_id": vendor["id"]})
+    response.set_cookie("access_token", token, httponly=True, samesite="none", max_age=28800, path="/", secure=True)
+    return {"id": vuid, "email": email, "name": vendor["name"], "role": "vendor",
+            "vendor_id": vendor["id"], "category": vendor["category"], "token": token}
+
+@api.get("/vendor/work-orders")
+async def vendor_list_jobs(user: dict = Depends(_require_vendor)):
+    items = await db.work_orders.find({"vendor_id": user["vendor_id"]}, {"_id": 0}).sort("created_at", -1).to_list(200)
+    return items
+
+@api.post("/vendor/work-orders/{wo_id}/status")
+async def vendor_update_status(wo_id: str, data: StatusUpdateIn, user: dict = Depends(_require_vendor)):
+    wo = await db.work_orders.find_one({"id": wo_id, "vendor_id": user["vendor_id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    ts = now_iso()
+    audit = wo.get("audit_trail", [])
+    label_map = {"in_progress": "Work In Progress", "resolved": "Resolved"}
+    audit.append({"event": label_map.get(data.status, data.status), "actor": "vendor", "at": ts})
+    update = {"status": data.status, "audit_trail": audit}
+    if data.status == "resolved":
+        update["resolved_at"] = ts
+    await db.work_orders.update_one({"id": wo_id}, {"$set": update})
+    send_sms(wo["tenant_phone"], f"PropPulse: '{wo['title']}' - {label_map.get(data.status, data.status)}.")
+    return {"ok": True}
+
+# ---------------------- Tenant Self-Registration ----------------------
+@api.post("/auth/tenant-register")
+async def tenant_register(data: TenantRegisterIn, response: Response):
+    email = data.email.lower()
+    unit = await db.units.find_one({"invite_code": data.invite_code})
+    if not unit:
+        raise HTTPException(400, "Invalid invite code")
+    if unit.get("email_registered"):
+        raise HTTPException(400, "Invite already used")
+    await db.units.update_one({"id": unit["id"]}, {"$set": {
+        "tenant_email": email, "tenant_password_hash": hash_password(data.password), "email_registered": True
+    }})
+    tuid = f"tenant:{unit['id']}"
+    token = create_access_token(tuid, email, role="tenant", extra={"unit_id": unit["id"]})
+    response.set_cookie("access_token", token, httponly=True, samesite="none", max_age=28800, path="/", secure=True)
+    return {"id": tuid, "email": email, "name": unit["tenant_name"], "role": "tenant",
+            "unit_id": unit["id"], "unit_name": unit["name"], "portal_token": unit["portal_token"],
+            "token": token}
+
+# ---------------------- Recurring Maintenance Schedules ----------------------
+@api.get("/schedules")
+async def list_schedules(user: dict = Depends(require_landlord)):
+    items = await db.schedules.find({"landlord_id": user["id"]}, {"_id": 0}).to_list(500)
+    return items
+
+@api.post("/schedules")
+async def create_schedule(data: ScheduleIn, user: dict = Depends(require_landlord)):
+    unit = await db.units.find_one({"id": data.unit_id, "landlord_id": user["id"]})
+    if not unit:
+        raise HTTPException(404, "Unit not found")
+    sid = str(uuid.uuid4())
+    next_run = data.next_run or (datetime.now(timezone.utc) + timedelta(days=data.interval_days)).isoformat()
+    doc = {"id": sid, "landlord_id": user["id"], "unit_id": data.unit_id, "unit_name": unit["name"],
+           "title": data.title, "description": data.description, "category": data.category,
+           "interval_days": data.interval_days, "next_run": next_run,
+           "created_at": now_iso(), "runs": 0}
+    await db.schedules.insert_one(doc)
+    doc.pop("_id", None)
+    return doc
+
+@api.delete("/schedules/{sid}")
+async def delete_schedule(sid: str, user: dict = Depends(require_landlord)):
+    await db.schedules.delete_one({"id": sid, "landlord_id": user["id"]})
+    return {"ok": True}
+
+@api.post("/schedules/{sid}/run")
+async def run_schedule(sid: str, user: dict = Depends(require_landlord)):
+    sched = await db.schedules.find_one({"id": sid, "landlord_id": user["id"]})
+    if not sched:
+        raise HTTPException(404, "Not found")
+    unit = await db.units.find_one({"id": sched["unit_id"]})
+    triage = compute_severity(sched["category"], sched.get("description", ""))
+    ts = now_iso()
+    wo_id = str(uuid.uuid4())
+    await db.work_orders.insert_one({
+        "id": wo_id, "landlord_id": user["id"], "unit_id": unit["id"], "unit_name": unit["name"],
+        "tenant_name": unit["tenant_name"], "tenant_phone": unit["tenant_phone"],
+        "title": f"[Scheduled] {sched['title']}", "description": sched.get("description", ""),
+        "category": sched["category"], "photo_paths": [], "severity_score": triage["severity_score"],
+        "priority": triage["priority"], "status": "reported", "vendor_id": None, "vendor_name": None,
+        "audit_trail": [{"event": "Scheduled Maintenance Created", "actor": "system", "at": ts}],
+        "created_at": ts, "resolved_at": None,
+    })
+    next_run = (datetime.now(timezone.utc) + timedelta(days=sched["interval_days"])).isoformat()
+    await db.schedules.update_one({"id": sid}, {"$set": {"next_run": next_run}, "$inc": {"runs": 1}})
+    return {"ok": True, "work_order_id": wo_id}
+
 
 app.include_router(api)
 

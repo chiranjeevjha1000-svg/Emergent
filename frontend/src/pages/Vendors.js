@@ -64,18 +64,30 @@ export default function Vendors() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {items.length === 0 && <div className="text-sm text-[var(--pp-text-secondary)] pp-card p-4">None yet.</div>}
               {items.map(v => (
-                <div key={v.id} className="pp-card p-4 flex items-center justify-between">
-                  <div className="min-w-0">
-                    <div className="font-bold truncate">{v.name}</div>
-                    <div className="text-xs text-[var(--pp-text-secondary)] flex items-center gap-2 mt-1">
-                      <span className="inline-flex items-center gap-1"><Star className="w-3 h-3" /> {v.rating}</span>
-                      <span>·</span>
-                      <span>${v.rate_per_hour}/h</span>
-                      <span>·</span>
-                      <span className="truncate">{v.phone}</span>
+                <div key={v.id} className="pp-card p-4">
+                  <div className="flex items-center justify-between">
+                    <div className="min-w-0">
+                      <div className="font-bold truncate">{v.name}</div>
+                      <div className="text-xs text-[var(--pp-text-secondary)] flex items-center gap-2 mt-1">
+                        <span className="inline-flex items-center gap-1"><Star className="w-3 h-3" /> {v.rating}</span>
+                        <span>·</span>
+                        <span>${v.rate_per_hour}/h</span>
+                        <span>·</span>
+                        <span className="truncate">{v.phone}</span>
+                      </div>
                     </div>
+                    <button data-testid={`del-vendor-${v.id}`} onClick={() => del(v.id)} className="pp-btn-ghost p-2"><Trash2 className="w-4 h-4" /></button>
                   </div>
-                  <button data-testid={`del-vendor-${v.id}`} onClick={() => del(v.id)} className="pp-btn-ghost p-2"><Trash2 className="w-4 h-4" /></button>
+                  {v.invite_code && !v.email_registered && (
+                    <div className="mt-3 pt-2 border-t border-[var(--pp-border)] flex items-center gap-2 flex-wrap text-xs">
+                      <span className="pp-label">Vendor Signup Code</span>
+                      <code className="bg-blue-50 text-[var(--pp-primary)] font-bold px-2 py-1 rounded">{v.invite_code}</code>
+                      <button onClick={() => { navigator.clipboard.writeText(v.invite_code); toast.success("Copied"); }} className="pp-btn-ghost text-xs">Copy</button>
+                    </div>
+                  )}
+                  {v.email_registered && v.email && (
+                    <div className="mt-3 pt-2 border-t border-[var(--pp-border)] text-xs text-green-700">✓ Registered ({v.email})</div>
+                  )}
                 </div>
               ))}
             </div>

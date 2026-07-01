@@ -1,12 +1,13 @@
 import React from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { Activity, LayoutDashboard, Users, Building, Wrench, BookOpen, LogOut } from "lucide-react";
+import { Activity, LayoutDashboard, Users, Building, Wrench, BookOpen, LogOut, Calendar } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 
 const NAV = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, tid: "nav-dashboard" },
   { to: "/units", label: "Units", icon: Building, tid: "nav-units" },
   { to: "/vendors", label: "Vendors", icon: Wrench, tid: "nav-vendors" },
+  { to: "/schedules", label: "Schedules", icon: Calendar, tid: "nav-schedules" },
   { to: "/ledger", label: "Ledger", icon: BookOpen, tid: "nav-ledger" },
 ];
 

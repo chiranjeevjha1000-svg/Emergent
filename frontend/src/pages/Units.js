@@ -82,6 +82,17 @@ export default function Units() {
               <button data-testid={`copy-portal-${u.id}`} onClick={() => copyPortal(u.portal_token)} className="pp-btn-ghost text-xs inline-flex items-center gap-1"><Copy className="w-3 h-3" /> Copy</button>
               <a data-testid={`open-portal-${u.id}`} href={`/report/${u.portal_token}`} target="_blank" rel="noreferrer" className="pp-btn-ghost text-xs inline-flex items-center gap-1"><ExternalLink className="w-3 h-3" /> Open</a>
             </div>
+            {u.invite_code && !u.email_registered && (
+              <div className="mt-3 pt-3 border-t border-[var(--pp-border)] flex items-center gap-2 flex-wrap">
+                <span className="pp-label">Tenant Signup Code</span>
+                <code className="text-xs bg-blue-50 text-[var(--pp-primary)] font-bold px-2 py-1 rounded">{u.invite_code}</code>
+                <button onClick={() => { navigator.clipboard.writeText(u.invite_code); toast.success("Invite code copied"); }} className="pp-btn-ghost text-xs inline-flex items-center gap-1"><Copy className="w-3 h-3" /> Copy</button>
+                <span className="text-xs text-[var(--pp-text-secondary)]">Tenant registers at <code>/tenant/register</code></span>
+              </div>
+            )}
+            {u.email_registered && (
+              <div className="mt-3 pt-3 border-t border-[var(--pp-border)] text-xs text-green-700">✓ Tenant claimed this unit ({u.tenant_email})</div>
+            )}
           </div>
         ))}
       </div>

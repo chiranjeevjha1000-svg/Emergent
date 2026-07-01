@@ -55,6 +55,10 @@ export default function TenantLogin() {
           <div className="text-sm text-[var(--pp-text-secondary)] mt-5 text-center">
             Are you a landlord? <Link to="/login" data-testid="tenant-to-landlord-link" className="text-[var(--pp-primary)] font-semibold">Landlord sign in</Link>
           </div>
+          <div className="pp-divider my-4" />
+          <div className="text-sm text-[var(--pp-text-secondary)] text-center">
+            Have an invite code? <Link to="/tenant/register" data-testid="tenant-to-register-link" className="text-[var(--pp-primary)] font-semibold">Claim your unit</Link>
+          </div>
         </div>
       </div>
     </div>

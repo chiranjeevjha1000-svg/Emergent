@@ -15,8 +15,9 @@ export default function Landing() {
             <span className="text-xl font-extrabold tracking-tight pp-heading">PropPulse</span>
           </div>
           <div className="flex items-center gap-2 md:gap-3">
-            <Link to="/tenant/login" data-testid="nav-tenant-login" className="text-sm font-semibold text-[var(--pp-text-secondary)] hover:text-[var(--pp-primary)]">Tenant sign in</Link>
-            <Link to="/login" data-testid="nav-login-link" className="pp-btn-ghost text-sm">Landlord sign in</Link>
+            <Link to="/vendor/login" data-testid="nav-vendor-login" className="text-sm font-semibold text-[var(--pp-text-secondary)] hover:text-[var(--pp-primary)] hidden md:inline">Vendor</Link>
+            <Link to="/tenant/login" data-testid="nav-tenant-login" className="text-sm font-semibold text-[var(--pp-text-secondary)] hover:text-[var(--pp-primary)]">Tenant</Link>
+            <Link to="/login" data-testid="nav-login-link" className="pp-btn-ghost text-sm">Landlord</Link>
             <Link to="/register" data-testid="nav-register-link" className="pp-btn-primary text-sm">Start Free</Link>
           </div>
         </div>
