@@ -311,14 +311,26 @@ async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
     portal_token = secrets.token_urlsafe(16)
     invite_code = secrets.token_urlsafe(6)
     payload = data.model_dump()
-    tenant_pw = payload.pop("tenant_password", None) or "tenant123"
+    # Auto-generate 6-char alphanumeric temporary password (feature #2)
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    tenant_pw = payload.pop("tenant_password", None) or "".join(secrets.choice(alphabet) for _ in range(6))
     doc = {"id": unit_id, "landlord_id": user["id"], **payload,
            "tenant_password_hash": hash_password(tenant_pw),
            "portal_token": portal_token, "invite_code": invite_code,
            "email_registered": False, "created_at": now_iso()}
     await db.units.insert_one(doc)
+    # Auto-send Twilio SMS with credentials (wrapped in try/catch)
+    app_url = os.environ.get("APP_PUBLIC_URL", "")
+    try:
+        send_sms(
+            payload["tenant_phone"],
+            f"Welcome to your Tenant Portal. You can report maintenance issues here: {app_url}/tenant/login. Your temporary login PIN is: {tenant_pw}"
+        )
+    except Exception as e:
+        logger.error(f"Tenant welcome SMS failed: {e}")
     doc.pop("_id", None)
     doc.pop("tenant_password_hash", None)
+    doc["temporary_password"] = tenant_pw  # returned once so landlord sees it
     return doc
 
 @api.delete("/units/{unit_id}")
@@ -988,6 +1000,61 @@ async def manual_ai_dispatch(wo_id: str, user: dict = Depends(require_landlord))
     if not wo:
         raise HTTPException(404, "Not found")
     return await ai_auto_dispatch(wo_id)
+
+
+# ---------------------- AI Vendor Brief (Feature #3) ----------------------
+@api.post("/ai/generate-brief/{wo_id}")
+async def generate_vendor_brief(wo_id: str, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    msgs = await db.messages.find({"work_order_id": wo_id}, {"_id": 0}).sort("at", 1).to_list(50)
+    chat_log = "\n".join([f"{m['sender_name']} ({m['sender']}): {m['body']}" for m in msgs])
+    context_text = (f"Issue: {wo['title']}\nCategory: {wo['category']}\nPriority: {wo['priority']} "
+                    f"(severity {wo['severity_score']}/10)\nUnit: {wo['unit_name']}\n"
+                    f"Description: {wo['description']}\n\nChat history:\n{chat_log or '(none)'}")
+    if not EMERGENT_LLM_KEY:
+        raise HTTPException(500, "AI unavailable")
+    try:
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"brief-{wo_id}",
+            system_message="Summarize this maintenance issue into a 3-bullet-point brief suitable for a contractor, noting the core issue and urgency. Use plain bullets starting with '- '. Be concise and technical.",
+        ).with_model("openai", "gpt-4o-mini")
+        resp = await chat.send_message(UserMessage(text=context_text))
+        return {"brief": resp}
+    except Exception as e:
+        logger.error(f"AI brief failed: {e}")
+        raise HTTPException(502, f"AI generation failed: {str(e)[:200]}")
+
+
+# ---------------------- 1099-NEC YTD (Feature #4) ----------------------
+@api.get("/vendors/ytd")
+async def vendors_ytd(user: dict = Depends(require_landlord)):
+    from datetime import date
+    year_start = datetime(date.today().year, 1, 1, tzinfo=timezone.utc).isoformat()
+    entries = await db.ledger.find({"landlord_id": user["id"], "at": {"$gte": year_start}}, {"_id": 0}).to_list(20000)
+    totals = {}
+    for e in entries:
+        vid = e.get("vendor_id")
+        if not vid:
+            continue
+        totals[vid] = totals.get(vid, 0) + (e.get("amount", 0) or 0)
+    results = []
+    for vid, total in totals.items():
+        v = await db.vendors.find_one({"id": vid}, {"_id": 0, "password_hash": 0})
+        if not v:
+            continue
+        results.append({
+            "vendor_id": vid,
+            "vendor_name": v["name"],
+            "ytd_total": round(total, 2),
+            "threshold_exceeded": total >= 600,
+        })
+    results.sort(key=lambda r: r["ytd_total"], reverse=True)
+    return {"year": datetime.now(timezone.utc).year, "vendors": results,
+            "flagged": [r for r in results if r["threshold_exceeded"]]}
 
 
 app.include_router(api)

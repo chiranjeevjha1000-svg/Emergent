@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { useParams, Link } from "react-router-dom";
 import { toast } from "sonner";
-import { ArrowLeft, Send, Paperclip, Image as ImageIcon, ChevronRight, Receipt, Plus } from "lucide-react";
+import { ArrowLeft, Send, Paperclip, Image as ImageIcon, ChevronRight, Receipt, Plus, Sparkles, Loader2 } from "lucide-react";
 import { api, fmtTime, priorityClass, statusLabel, fileUrl, formatErr } from "../lib/api";
 import Shell from "./Shell";
 import { useAuth } from "../context/AuthContext";

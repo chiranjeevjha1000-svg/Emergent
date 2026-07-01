@@ -18,8 +18,12 @@ export default function Units() {
   const create = async (e) => {
     e.preventDefault();
     try {
-      await api.post("/units", form);
-      toast.success("Unit added");
+      const { data } = await api.post("/units", form);
+      if (data.temporary_password) {
+        toast.success(`Unit added. Tenant PIN: ${data.temporary_password} (SMS sent to ${form.tenant_phone})`, { duration: 12000 });
+      } else {
+        toast.success("Unit added");
+      }
       setShowForm(false);
       setForm({ name: "", address: "", tenant_name: "", tenant_phone: "", tenant_email: "" });
       load();

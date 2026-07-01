@@ -7,12 +7,13 @@ import Shell from "./Shell";
 export default function Dashboard() {
   const [stats, setStats] = useState(null);
   const [wos, setWos] = useState([]);
+  const [ytd, setYtd] = useState(null);
   const [filter, setFilter] = useState("All");
   const [catFilter, setCatFilter] = useState("All");
 
   const load = async () => {
-    const [s, w] = await Promise.all([api.get("/stats"), api.get("/work-orders")]);
-    setStats(s.data); setWos(w.data);
+    const [s, w, y] = await Promise.all([api.get("/stats"), api.get("/work-orders"), api.get("/vendors/ytd")]);
+    setStats(s.data); setWos(w.data); setYtd(y.data);
   };
   useEffect(() => { load(); }, []);
 
@@ -26,6 +27,17 @@ export default function Dashboard() {
 
   return (
     <Shell title="Command Center" subtitle="Maintenance triage">
+      {/* 1099-NEC Alert Banner */}
+      {ytd?.flagged?.length > 0 && (
+        <div data-testid="tax-1099-alert" className="mb-6 rounded-md border-2 border-[var(--pp-alert)] bg-red-50 p-4">
+          {ytd.flagged.map(v => (
+            <div key={v.vendor_id} className="text-sm font-semibold text-[var(--pp-alert)] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 mt-0.5 flex-shrink-0" />
+              <span>⚠️ 1099-NEC Alert: <strong>{v.vendor_name}</strong> has exceeded $600 (YTD ${v.ytd_total.toFixed(2)}) in payments this calendar year. Tax form required.</span>
+            </div>
+          ))}
+        </div>
+      )}
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4 mb-6 md:mb-8">
         <StatCard data-testid="stat-open" label="Open Tickets" value={stats?.open_wos ?? "—"} icon={<Clock className="w-5 h-5" />} accent="primary" />
