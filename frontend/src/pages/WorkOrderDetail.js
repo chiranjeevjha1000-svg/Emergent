@@ -108,6 +108,13 @@ export default function WorkOrderDetail() {
             <div className="flex items-center justify-between"><span className="text-sm">Vendor</span><span className="text-sm font-semibold">{wo.vendor_name || "Unassigned"}</span></div>
           </div>
           <div className="mt-4 flex flex-wrap gap-2">
+            {!wo.vendor_id && (
+              <button data-testid="ai-dispatch-btn" disabled={busy} onClick={async () => {
+                setBusy(true);
+                try { const { data } = await api.post(`/work-orders/${id}/ai-dispatch`); toast.success(`AI dispatched ${data.vendor}`); await load(); }
+                catch (err) { toast.error(formatErr(err)); } finally { setBusy(false); }
+              }} className="pp-btn-primary text-xs inline-flex items-center gap-1">✨ AI Auto-Dispatch</button>
+            )}
             {wo.status !== "in_progress" && wo.vendor_id && (
               <button data-testid="status-in-progress-btn" disabled={busy} onClick={() => updateStatus("in_progress")} className="pp-btn-ghost text-xs">Mark In Progress</button>
             )}
@@ -115,6 +122,11 @@ export default function WorkOrderDetail() {
               <button data-testid="status-resolved-btn" disabled={busy} onClick={() => updateStatus("resolved")} className="pp-btn-primary text-xs">Mark Resolved</button>
             )}
           </div>
+          {wo.ai_reason && (
+            <div className="mt-3 text-xs bg-blue-50 border border-blue-200 rounded p-2 text-[var(--pp-primary)]">
+              <span className="font-bold">🤖 AI reason:</span> {wo.ai_reason}
+            </div>
+          )}
         </div>
         <div className="pp-card p-5">
           <span className="pp-label">Suggested Vendors</span>

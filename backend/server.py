@@ -435,6 +435,10 @@ async def tenant_create_wo(token: str, data: WorkOrderTenantIn):
     })
     # mock SMS to landlord
     send_sms(unit["tenant_phone"], f"PropPulse: Your issue '{data.title}' was received. We'll dispatch a vendor shortly.")
+    try:
+        await ai_auto_dispatch(wo_id)
+    except Exception as e:
+        logger.error(f"auto-dispatch: {e}")
     doc.pop("_id", None)
     return doc
 
@@ -796,6 +800,10 @@ async def tenant_create_wo_authed(data: WorkOrderTenantIn, user: dict = Depends(
         "attachment_path": None, "at": ts
     })
     send_sms(unit["tenant_phone"], f"PropPulse: Your issue '{data.title}' was received.")
+    try:
+        await ai_auto_dispatch(wo_id)
+    except Exception as e:
+        logger.error(f"auto-dispatch: {e}")
     doc.pop("_id", None)
     return doc
 
@@ -926,6 +934,60 @@ async def run_schedule(sid: str, user: dict = Depends(require_landlord)):
     next_run = (datetime.now(timezone.utc) + timedelta(days=sched["interval_days"])).isoformat()
     await db.schedules.update_one({"id": sid}, {"$set": {"next_run": next_run}, "$inc": {"runs": 1}})
     return {"ok": True, "work_order_id": wo_id}
+
+
+# ---------------------- AI Auto-Dispatch ----------------------
+async def ai_auto_dispatch(wo_id: str) -> dict:
+    wo = await db.work_orders.find_one({"id": wo_id})
+    if not wo or wo.get("vendor_id"):
+        return {"skipped": True}
+    vendors = await db.vendors.find({"landlord_id": wo["landlord_id"], "category": wo["category"]}, {"_id": 0, "password_hash": 0}).to_list(20)
+    if not vendors:
+        return {"error": "No vendors"}
+    tenant_msg = None; vendor_msg = None; reason = None; pick = None
+    if EMERGENT_LLM_KEY:
+        try:
+            from emergentintegrations.llm.chat import LlmChat, UserMessage
+            chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=f"dispatch-{wo_id}",
+                           system_message="You are a maintenance dispatcher. Reply ONLY with JSON: {\"vendor_id\":\"...\",\"reason\":\"...\",\"tenant_message\":\"...\",\"vendor_message\":\"...\"}").with_model("anthropic", "claude-sonnet-4-5-20250929")
+            vlist = "\n".join([f"- id={v['id']} name={v['name']} rating={v.get('rating')} rate=${v.get('rate_per_hour')}/h" for v in vendors])
+            resp = await chat.send_message(UserMessage(text=f"Complaint: {wo['title']} - {wo['description']}\nCategory: {wo['category']} · Priority: {wo['priority']} · Severity: {wo['severity_score']}/10\nUnit: {wo['unit_name']} · Tenant: {wo['tenant_name']}\n\nVendors:\n{vlist}\n\nPick best vendor. Warm 1-sentence tenant message + professional 1-sentence vendor dispatch message."))
+            import json, re
+            m = re.search(r'\{.*\}', resp, re.DOTALL)
+            if m:
+                data = json.loads(m.group(0))
+                pick = next((v for v in vendors if v["id"] == data.get("vendor_id")), None)
+                reason = data.get("reason"); tenant_msg = data.get("tenant_message"); vendor_msg = data.get("vendor_message")
+        except Exception as e:
+            logger.error(f"AI dispatch failed: {e}")
+    if not pick:
+        pick = sorted(vendors, key=lambda v: v.get("rating", 0), reverse=True)[0]
+        reason = reason or "Top-rated vendor (AI fallback)"
+    tenant_msg = tenant_msg or f"We've dispatched {pick['name']} for your {wo['category'].lower()} issue. They'll arrive shortly."
+    vendor_msg = vendor_msg or f"New {wo['priority']} job at {wo['unit_name']}: {wo['title']}"
+    ts = now_iso()
+    audit = wo.get("audit_trail", [])
+    audit.append({"event": f"AI Auto-Dispatched: {pick['name']} — {reason}", "actor": "ai", "at": ts})
+    await db.work_orders.update_one({"id": wo_id}, {"$set": {
+        "vendor_id": pick["id"], "vendor_name": pick["name"],
+        "status": "vendor_dispatched", "audit_trail": audit, "ai_reason": reason,
+    }})
+    await db.messages.insert_one({"id": str(uuid.uuid4()), "work_order_id": wo_id,
+        "sender": "landlord", "sender_name": "PropPulse AI", "body": tenant_msg,
+        "attachment_path": None, "at": now_iso()})
+    await db.messages.insert_one({"id": str(uuid.uuid4()), "work_order_id": wo_id,
+        "sender": "landlord", "sender_name": "PropPulse AI", "body": f"[To vendor] {vendor_msg}",
+        "attachment_path": None, "at": now_iso()})
+    send_sms(wo["tenant_phone"], f"PropPulse: {tenant_msg}")
+    send_sms(pick["phone"], f"PropPulse: {vendor_msg}")
+    return {"vendor": pick["name"], "reason": reason, "tenant_message": tenant_msg, "vendor_message": vendor_msg}
+
+@api.post("/work-orders/{wo_id}/ai-dispatch")
+async def manual_ai_dispatch(wo_id: str, user: dict = Depends(require_landlord)):
+    wo = await db.work_orders.find_one({"id": wo_id, "landlord_id": user["id"]})
+    if not wo:
+        raise HTTPException(404, "Not found")
+    return await ai_auto_dispatch(wo_id)
 
 
 app.include_router(api)
