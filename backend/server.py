@@ -932,6 +932,8 @@ async def run_schedule(sid: str, user: dict = Depends(require_landlord)):
     if not sched:
         raise HTTPException(404, "Not found")
     unit = await db.units.find_one({"id": sched["unit_id"]})
+    if not unit:
+        raise HTTPException(400, "Unit no longer exists for this schedule")
     triage = compute_severity(sched["category"], sched.get("description", ""))
     ts = now_iso()
     wo_id = str(uuid.uuid4())
