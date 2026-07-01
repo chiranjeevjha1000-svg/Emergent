@@ -1,0 +1,23 @@
+{
+  "summary": "Backend-only verification of Regenerate PIN + 24h expiry logic. All 6 requested checks passed. Landlord login OK; regenerate-pin returns unified code (temporary_password === invite_code) with pin_expires_at ~24h ahead (23.98h). New code succeeds on /api/auth/tenant-login; old code returns 401. Newly created unit via POST /api/units also sets pin_expires_at ~24h out (23.99h). Manually setting pin_expires_at to a past date via mongo makes tenant-login return 401 with 'PIN expired. Ask your landlord to regenerate.' Vendors YTD regression OK — RapidFix flagged at $650 (>= $600).",
+  "tested_scope": ["backend", "auth", "integration"],
+  "passed": [
+    "POST /api/auth/login (admin@proppulse.com/admin123) -> 200",
+    "POST /api/units/{id}/regenerate-pin -> temporary_password === invite_code, pin_expires_at ~24h ahead (23.98h)",
+    "POST /api/auth/tenant-login with NEW code -> 200 (tenant token returned)",
+    "POST /api/auth/tenant-login with OLD code -> 401 'Invalid credentials'",
+    "POST /api/units sets pin_expires_at ~24h ahead (23.99h) and returns temporary_password",
+    "PIN expiry gate: past pin_expires_at -> tenant-login returns 401 'PIN expired. Ask your landlord to regenerate.'",
+    "GET /api/vendors/ytd regression: RapidFix Plumbing Co. flagged ($650, threshold_exceeded=true)"
+  ],
+  "failed": [],
+  "action_items": [],
+  "notes": [
+    "TenantLoginIn schema uses field name 'password' (not 'invite_code') — invite_code is passed via the password field. Confirmed working.",
+    "Some pre-existing units in DB still have pin_expires_at=null (Riverside Loft 7, Sunset Villa 22, etc.). Login for those units still works because the expiry check only rejects when pin_expires_at is set AND in the past. Not a blocker but landlord may want to run a one-time backfill.",
+    "Cleaned up: temp unit 'TestPinExpiry' deleted from DB after testing."
+  ],
+  "success_rate": {"backend": "100%", "frontend": "n/a (not in scope)"},
+  "retest_needed": false,
+  "full_testing_deferred": true
+}

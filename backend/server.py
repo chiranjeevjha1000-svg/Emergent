@@ -282,6 +282,9 @@ async def tenant_login(data: TenantLoginIn, response: Response):
         raise HTTPException(401, "Invalid credentials")
     if not verify_password(data.password, unit["tenant_password_hash"]):
         raise HTTPException(401, "Invalid credentials")
+    exp = unit.get("pin_expires_at")
+    if exp and datetime.fromisoformat(exp) < datetime.now(timezone.utc):
+        raise HTTPException(401, "PIN expired. Ask your landlord to regenerate.")
     tenant_uid = f"tenant:{unit['id']}"
     token = create_access_token(tenant_uid, email, role="tenant", extra={"unit_id": unit["id"]})
     response.set_cookie("access_token", token, httponly=True, samesite="none",
@@ -317,6 +320,7 @@ async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
     doc = {"id": unit_id, "landlord_id": user["id"], **payload,
            "tenant_password_hash": hash_password(tenant_pw),
            "portal_token": portal_token, "invite_code": invite_code,
+           "pin_expires_at": (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
            "email_registered": False, "created_at": now_iso()}
     await db.units.insert_one(doc)
     app_url = os.environ.get("APP_PUBLIC_URL", "")
@@ -331,6 +335,28 @@ async def create_unit(data: UnitIn, user: dict = Depends(require_landlord)):
     doc.pop("tenant_password_hash", None)
     doc["temporary_password"] = tenant_pw
     return doc
+
+@api.post("/units/{unit_id}/regenerate-pin")
+async def regenerate_pin(unit_id: str, user: dict = Depends(require_landlord)):
+    unit = await db.units.find_one({"id": unit_id, "landlord_id": user["id"]})
+    if not unit:
+        raise HTTPException(404, "Unit not found")
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    new_code = "".join(secrets.choice(alphabet) for _ in range(6))
+    expires = (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat()
+    await db.units.update_one({"id": unit_id}, {"$set": {
+        "tenant_password_hash": hash_password(new_code),
+        "invite_code": new_code,
+        "pin_expires_at": expires,
+        "email_registered": False,  # allow re-registration if needed
+    }})
+    app_url = os.environ.get("APP_PUBLIC_URL", "")
+    try:
+        send_sms(unit["tenant_phone"],
+                 f"PropPulse: Your NEW tenant PIN is {new_code}. Valid for 24 hours. Login at {app_url}/tenant/login")
+    except Exception as e:
+        logger.error(f"regen SMS failed: {e}")
+    return {"temporary_password": new_code, "invite_code": new_code, "pin_expires_at": expires}
 
 @api.delete("/units/{unit_id}")
 async def delete_unit(unit_id: str, user: dict = Depends(require_landlord)):
@@ -888,6 +914,9 @@ async def tenant_register(data: TenantRegisterIn, response: Response):
     unit = await db.units.find_one({"invite_code": data.invite_code})
     if not unit:
         raise HTTPException(400, "Invalid invite code")
+    exp = unit.get("pin_expires_at")
+    if exp and datetime.fromisoformat(exp) < datetime.now(timezone.utc):
+        raise HTTPException(400, "Invite code expired. Ask your landlord to regenerate.")
     if unit.get("email_registered"):
         raise HTTPException(400, "Invite already used")
     await db.units.update_one({"id": unit["id"]}, {"$set": {

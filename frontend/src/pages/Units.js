@@ -88,10 +88,26 @@ export default function Units() {
             </div>
             {u.invite_code && !u.email_registered && (
               <div className="mt-3 pt-3 border-t border-[var(--pp-border)] flex items-center gap-2 flex-wrap">
-                <span className="pp-label">Tenant Signup Code</span>
+                <span className="pp-label">Tenant PIN / Invite</span>
                 <code className="text-xs bg-blue-50 text-[var(--pp-primary)] font-bold px-2 py-1 rounded">{u.invite_code}</code>
-                <button onClick={() => { navigator.clipboard.writeText(u.invite_code); toast.success("Invite code copied"); }} className="pp-btn-ghost text-xs inline-flex items-center gap-1"><Copy className="w-3 h-3" /> Copy</button>
-                <span className="text-xs text-[var(--pp-text-secondary)]">Tenant registers at <code>/tenant/register</code></span>
+                <button onClick={() => { navigator.clipboard.writeText(u.invite_code); toast.success("Copied"); }} className="pp-btn-ghost text-xs inline-flex items-center gap-1"><Copy className="w-3 h-3" /> Copy</button>
+                <button
+                  data-testid={`regen-pin-${u.id}`}
+                  onClick={async () => {
+                    if (!window.confirm("Regenerate PIN? Old code will stop working immediately.")) return;
+                    try {
+                      const { data } = await api.post(`/units/${u.id}/regenerate-pin`);
+                      toast.success(`New PIN: ${data.temporary_password} (SMS sent, valid 24h)`, { duration: 15000 });
+                      load();
+                    } catch (err) { toast.error(formatErr(err)); }
+                  }}
+                  className="pp-btn-primary text-xs inline-flex items-center gap-1"
+                ><RefreshCw className="w-3 h-3" /> Regenerate PIN</button>
+                {u.pin_expires_at && (
+                  <span className="text-xs text-[var(--pp-text-secondary)]">
+                    Expires {new Date(u.pin_expires_at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                  </span>
+                )}
               </div>
             )}
             {u.email_registered && (
